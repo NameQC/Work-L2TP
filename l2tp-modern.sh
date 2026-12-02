@@ -16,6 +16,7 @@
 #     bash l2tp-modern.sh -h           # 帮助                             #
 #                                                                       #
 #   安装后脚本会复制为 /usr/bin/l2tp，可直接用 l2tp -a 等命令管理用户      #
+#   默认用户名/密码: NameQC（安装时直接回车即可）                           #
 #=======================================================================#
 
 set -o pipefail
@@ -29,6 +30,13 @@ STAMP="$(date +%Y%m%d%H%M%S)"
 DEFAULT_IPRANGE="192.168.18"
 DNS1="8.8.8.8"
 DNS2="8.8.4.4"
+
+# ---------------------- 默认凭据（可直接修改）----------------------
+# 安装时对"用户名/密码"直接回车即采用下面两个值
+DEFAULT_USER="NameQC"
+DEFAULT_PASS="NameQC"
+# 预共享密钥：留空 = 每次随机生成；如需固定值填 "NameQC" 即可
+DEFAULT_PSK=""
 
 # -------------------------- 基础工具 --------------------------
 msg()  { echo -e "$*"; }
@@ -137,16 +145,18 @@ preinstall() {
     [[ "$iprange" =~ ^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]] \
         || die "网段格式应为 x.x.x（例如 192.168.18）"
 
-    local def_psk def_user def_pass
-    def_psk="$(rand 24)"
-    def_user="vpnuser"
-    def_pass="$(rand 16)"
+    local def_psk def_user def_pass psk_hint
+    def_psk="${DEFAULT_PSK:-$(rand 24)}"
+    def_user="${DEFAULT_USER}"
+    def_pass="${DEFAULT_PASS}"
+    psk_hint="回车则随机生成"
+    [ -n "$DEFAULT_PSK" ] && psk_hint="${def_psk}"
 
-    read -r -p "预共享密钥 PSK [回车则随机生成]: " mypsk
+    read -r -p "预共享密钥 PSK [${psk_hint}]: " mypsk
     mypsk="${mypsk:-$def_psk}"
     read -r -p "用户名 [${def_user}]: " username
     username="${username:-$def_user}"
-    read -r -p "密码 [回车则随机生成]: " password
+    read -r -p "密码 [${def_pass}]: " password
     password="${password:-$def_pass}"
 
     cat <<EOF
@@ -171,10 +181,10 @@ install_packages() {
     if [ "$OS_FAMILY" = "rpm" ]; then
         if [ "$OS_MAJOR" -eq 7 ]; then
             yum -y install epel-release || die "EPEL 源安装失败"
-            yum -y install libreswan xl2tpd ppp lsof curl wget || die "软件包安装失败"
+            yum -y install libreswan xl2tpd ppp lsof curl wget firewalld || die "软件包安装失败"
         else
             dnf -y install epel-release || log "警告: EPEL 安装失败，继续尝试系统源"
-            dnf -y install libreswan xl2tpd ppp lsof curl wget || die "软件包安装失败"
+            dnf -y install libreswan xl2tpd ppp lsof curl wget firewalld || die "软件包安装失败"
         fi
     else
         export DEBIAN_FRONTEND=noninteractive
@@ -189,7 +199,9 @@ install_packages() {
     if ! command -v xl2tpd >/dev/null 2>&1 && [ ! -x /usr/sbin/xl2tpd ]; then
         die "xl2tpd 未安装成功"
     fi
-    log "依赖安装完成（libreswan: $(/usr/sbin/ipsec --version 2>/dev/null | head -n1)）"
+    SWAN_MAJOR="$(ipsec --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+' | head -n1 | cut -d. -f1)"
+    [ -n "$SWAN_MAJOR" ] || SWAN_MAJOR=4
+    log "依赖安装完成（libreswan 主版本: ${SWAN_MAJOR}）"
 }
 
 # -------------------------- 写配置 --------------------------
@@ -201,11 +213,15 @@ config_ipsec() {
 
     # 兼容 libreswan 3.x( CentOS 7 ) 与 4.x/5.x( CentOS 8/9、Ubuntu 22/24 )
     # 去掉了老脚本中新版已废弃的 nhelpers / virtual_private / rightsubnet=vhost:%priv
+    # ikev1-policy 仅 4.x 支持，3.25 遇到会直接解析失败
+    local ikev1_line=""
+    [ "${SWAN_MAJOR:-4}" -ge 4 ] && ikev1_line="    ikev1-policy=accept"
+
     cat > /etc/ipsec.conf <<EOF
 version 2.0
 
 config setup
-    ikev1-policy=accept
+${ikev1_line}
     uniqueids=no
 
 conn L2TP-PSK
@@ -223,7 +239,7 @@ conn L2TP-PSK
     right=%any
     rightprotoport=17/%any
     pfs=no
-    forceencaps=yes
+    encapsulation=yes
     dpddelay=40
     dpdtimeout=130
     dpdaction=clear
@@ -306,47 +322,73 @@ config_sysctl() {
     log "配置内核转发参数..."
     backup_file /etc/sysctl.conf
     mkdir -p /etc/sysctl.d
-    cat > /etc/sysctl.d/99-l2tp.conf <<EOF
-# Added by L2TP installer
-net.ipv4.ip_forward = 1
-net.ipv4.conf.all.accept_redirects = 0
-net.ipv4.conf.default.accept_redirects = 0
-net.ipv4.conf.all.send_redirects = 0
-net.ipv4.conf.default.send_redirects = 0
-net.ipv4.conf.all.accept_source_route = 0
-net.ipv4.conf.default.accept_source_route = 0
-net.ipv4.conf.all.rp_filter = 0
-net.ipv4.conf.default.rp_filter = 0
-EOF
+    {
+        echo "# Added by L2TP installer"
+        echo "net.ipv4.ip_forward = 1"
+        echo "net.ipv4.conf.all.accept_redirects = 0"
+        echo "net.ipv4.conf.default.accept_redirects = 0"
+        echo "net.ipv4.conf.all.send_redirects = 0"
+        echo "net.ipv4.conf.default.send_redirects = 0"
+        echo "net.ipv4.conf.all.accept_source_route = 0"
+        echo "net.ipv4.conf.default.accept_source_route = 0"
+        echo "net.ipv4.conf.all.rp_filter = 0"
+        echo "net.ipv4.conf.default.rp_filter = 0"
+        # 必须逐网卡关闭，否则 ipsec verify 仍会报 rp_filter ENABLED
+        for each in $(ls /proc/sys/net/ipv4/conf/ 2>/dev/null); do
+            echo "net.ipv4.conf.${each}.rp_filter = 0"
+            echo "net.ipv4.conf.${each}.accept_redirects = 0"
+            echo "net.ipv4.conf.${each}.send_redirects = 0"
+        done
+    } > /etc/sysctl.d/99-l2tp.conf
     sysctl --system >/dev/null 2>&1 || sysctl -p >/dev/null 2>&1 || true
     sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || true
+    for each in $(ls /proc/sys/net/ipv4/conf/ 2>/dev/null); do
+        sysctl -w "net.ipv4.conf.${each}.rp_filter=0" >/dev/null 2>&1 || true
+    done
 }
 
 # -------------------------- 防火墙 / NAT --------------------------
 ipt_add() {
-    iptables -C "$@" 2>/dev/null || iptables -A "$@"
+    local chain="$1"
+    shift
+    iptables -C "$chain" "$@" 2>/dev/null || iptables -I "$chain" 1 "$@"
 }
 
 ipt_nat_add() {
     iptables -t nat -C POSTROUTING "$@" 2>/dev/null \
-        || iptables -t nat -A POSTROUTING "$@"
+        || iptables -t nat -I POSTROUTING 1 "$@"
 }
 
 config_firewall() {
     log "配置防火墙与 NAT..."
     if [ "$OS_FAMILY" = "rpm" ]; then
         if ! systemctl is-active --quiet firewalld; then
-            systemctl enable --now firewalld >/dev/null 2>&1 \
-                || die "firewalld 无法启动，请检查容器/系统环境"
+            systemctl enable --now firewalld >/dev/null 2>&1 || true
         fi
-        firewall-cmd --permanent --add-service=ipsec >/dev/null 2>&1 || true
-        firewall-cmd --permanent --add-port=500/udp  >/dev/null 2>&1 || true
-        firewall-cmd --permanent --add-port=4500/udp >/dev/null 2>&1 || true
-        firewall-cmd --permanent --add-port=1701/udp >/dev/null 2>&1 || true
-        firewall-cmd --permanent --add-masquerade    >/dev/null 2>&1 || true
-        firewall-cmd --reload >/dev/null 2>&1 || true
-        echo "----- 当前 firewalld 规则 -----"
-        firewall-cmd --list-all 2>/dev/null || true
+        if systemctl is-active --quiet firewalld; then
+            firewall-cmd --permanent --add-service=ipsec >/dev/null 2>&1 || true
+            firewall-cmd --permanent --add-port=500/udp  >/dev/null 2>&1 || true
+            firewall-cmd --permanent --add-port=4500/udp >/dev/null 2>&1 || true
+            firewall-cmd --permanent --add-port=1701/udp >/dev/null 2>&1 || true
+            firewall-cmd --permanent --add-masquerade    >/dev/null 2>&1 || true
+            firewall-cmd --reload >/dev/null 2>&1 || true
+            echo "----- 当前 firewalld 规则 -----"
+            firewall-cmd --list-all 2>/dev/null || true
+        else
+            # 容器或精简系统无法运行 firewalld 时，回退到 iptables
+            log "警告: firewalld 不可用，回退到 iptables"
+            $PKG -y install iptables-services >/dev/null 2>&1 || true
+            ipt_add INPUT -p udp --dport 500  -j ACCEPT
+            ipt_add INPUT -p udp --dport 4500 -j ACCEPT
+            ipt_add INPUT -p udp --dport 1701 -j ACCEPT
+            ipt_add FORWARD -s "${iprange}.0/24" -j ACCEPT
+            ipt_add FORWARD -d "${iprange}.0/24" -j ACCEPT
+            ipt_nat_add -s "${iprange}.0/24" -o "$IFACE" -j MASQUERADE
+            iptables-save > /etc/sysconfig/iptables
+            systemctl enable iptables >/dev/null 2>&1 || true
+            echo "----- 当前 iptables 规则 -----"
+            iptables -S 2>/dev/null | head -30 || true
+        fi
     else
         # Ubuntu: iptables/nftables 后端，规则落盘到 /etc/iptables/rules.v4
         ipt_add INPUT -p udp --dport 500  -j ACCEPT
@@ -369,6 +411,7 @@ start_services() {
     modprobe pppol2tp 2>/dev/null || true
     systemctl daemon-reload >/dev/null 2>&1 || true
     systemctl enable ipsec xl2tpd >/dev/null 2>&1 || true
+    systemctl reset-failed ipsec xl2tpd >/dev/null 2>&1 || true
     systemctl restart ipsec || die "ipsec 启动失败，请执行 journalctl -u ipsec -xe 排查"
     systemctl restart xl2tpd || die "xl2tpd 启动失败，请执行 journalctl -u xl2tpd -xe 排查"
     sleep 2
