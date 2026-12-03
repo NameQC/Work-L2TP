@@ -28,15 +28,15 @@ LOG="${cur_dir}/l2tp-install.log"
 STAMP="$(date +%Y%m%d%H%M%S)"
 
 DEFAULT_IPRANGE="192.168.18"
-DNS1="8.8.8.8"
-DNS2="8.8.4.4"
+DNS1="223.5.5.5"
+DNS2="114.114.114.114"
 
 # ---------------------- 默认凭据（可直接修改）----------------------
 # 安装时对"用户名/密码"直接回车即采用下面两个值
 DEFAULT_USER="NameQC"
 DEFAULT_PASS="NameQC"
 # 预共享密钥：留空 = 每次随机生成；如需固定值填 "NameQC" 即可
-DEFAULT_PSK=""
+DEFAULT_PSK="NameQC"
 
 # -------------------------- 基础工具 --------------------------
 msg()  { echo -e "$*"; }
@@ -211,9 +211,9 @@ config_ipsec() {
     backup_file /etc/ipsec.secrets
     mkdir -p /etc/ipsec.d
 
-    # 兼容 libreswan 3.x( CentOS 7 ) 与 4.x/5.x( CentOS 8/9、Ubuntu 22/24 )
-    # 去掉了老脚本中新版已废弃的 nhelpers / virtual_private / rightsubnet=vhost:%priv
-    # ikev1-policy 仅 4.x 支持，3.25 遇到会直接解析失败
+    # 兼容 libreswan 3.x( CentOS 7 / Ubuntu 22 ) 与 4.x/5.x( CentOS 8/9、Ubuntu 24 )
+    # virtual_private 需排除客户端地址池，否则 NAT 客户端的策略匹配会失败
+    # ikev1-policy 仅 4.x 支持，3.x 遇到会直接解析失败
     local ikev1_line=""
     [ "${SWAN_MAJOR:-4}" -ge 4 ] && ikev1_line="    ikev1-policy=accept"
 
@@ -222,6 +222,7 @@ version 2.0
 
 config setup
 ${ikev1_line}
+    virtual_private=%v4:10.0.0.0/8,%v4:192.168.0.0/16,%v4:172.16.0.0/12,%v4:!${iprange}.0/24
     uniqueids=no
 
 conn L2TP-PSK
@@ -230,8 +231,8 @@ conn L2TP-PSK
     auto=add
     keyingtries=3
     rekey=no
-    ikelifetime=8h
-    keylife=1h
+    ikelifetime=24h
+    salifetime=24h
     type=transport
     left=%defaultroute
     leftid=${PUBLIC_IP}
@@ -240,11 +241,11 @@ conn L2TP-PSK
     rightprotoport=17/%any
     pfs=no
     encapsulation=yes
-    dpddelay=40
-    dpdtimeout=130
+    dpddelay=30
+    dpdtimeout=300
     dpdaction=clear
     ike=aes256-sha2;modp2048,aes128-sha2;modp2048,aes256-sha1;modp2048,aes128-sha1;modp2048
-    phase2alg=aes128-sha1,aes256-sha1,aes128-sha2,aes256-sha2
+    phase2alg=aes_gcm-null,aes128-sha1,aes256-sha1,aes256-sha2_512,aes128-sha2,aes256-sha2
     sha2-truncbug=no
 EOF
 
@@ -292,22 +293,19 @@ length bit = yes
 EOF
 
     cat > /etc/ppp/options.xl2tpd <<EOF
++mschap-v2
 ipcp-accept-local
 ipcp-accept-remote
-require-mschap-v2
-refuse-pap
-ms-dns ${DNS1}
-ms-dns ${DNS2}
 noccp
 auth
-hide-password
-idle 1800
-mtu 1410
-mru 1410
-nodefaultroute
-debug
+mtu 1280
+mru 1280
 proxyarp
+lcp-echo-failure 4
+lcp-echo-interval 30
 connect-delay 5000
+ms-dns ${DNS1}
+ms-dns ${DNS2}
 EOF
 
     cat > /etc/ppp/chap-secrets <<EOF
